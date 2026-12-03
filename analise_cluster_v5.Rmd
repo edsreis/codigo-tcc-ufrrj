@@ -1,0 +1,1396 @@
+---
+title: "Contratações públicas e fornecedores locais em municípios mineiros: uma análise de agrupamentos"
+author: "Eduardo Sá dos Reis"
+lang: pt-BR
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    extra_dependencies: ["fvextra"]
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.align = "center", fig.width = 9, fig.height = 5.5, out.width = "95%"
+)
+```
+
+```{=latex}
+\fvset{breaklines=true, breakanywhere=true, fontsize=\small}
+```
+
+
+# 0. Configuração, parâmetros e funções auxiliares
+
+Esta seção concentra os parâmetros de toda a análise (variáveis, sementes aleatórias, cortes e números de grupos). Para repetir a análise com outras escolhas, basta alterar os valores abaixo.
+
+```{r configuracao}
+# ------------------------------------------------------------
+# PARÂMETROS GERAIS
+# lista de variáveis, sementes e
+# parâmetros em um único lugar, para que a análise seja reproduzível.
+# ------------------------------------------------------------
+
+# Arquivo de entrada (exportado da camada Gold do DuckDB)
+ARQUIVO_BASE <- "base_analitica_v3_3.csv"
+
+# Semente aleatória. O método de Ward é determinístico, mas k-médias, PAM,
+# reamostragens (clusterboot) e estatística gap usam sorteios.
+SEMENTE <- 2025
+
+# Variáveis da análise (duas de compras locais e três socioeconômicas)
+VARS_COMPRAS <- c("perc_valor_local", "perc_contratacoes_locais")
+VARS_SOCIO   <- c("rendimento_pc_2022", "vinculos_formais_1000hab", "pib_pc_2023")
+VARS         <- c(VARS_COMPRAS, VARS_SOCIO)
+
+ROTULOS <- c(
+  perc_valor_local         = "Valor contratado com fornecedores locais (%)",
+  perc_contratacoes_locais = "Contratações com fornecedores locais (%)",
+  rendimento_pc_2022       = "Rendimento domiciliar per capita (em reais)",
+  vinculos_formais_1000hab = "Vínculos formais por mil habitantes",
+  pib_pc_2023              = "PIB per capita (em reais)"
+)
+ROT_CURTO <- c(
+  perc_valor_local         = "% valor local",
+  perc_contratacoes_locais = "% contratações locais",
+  rendimento_pc_2022       = "Rendimento pc",
+  vinculos_formais_1000hab = "Vínculos/mil hab.",
+  pib_pc_2023              = "PIB pc"
+)
+
+# Número de clusters da solução principal. A decisão é documentada na seção 7.4
+# com os critérios da Tabela de comparação (silhueta, tamanho, estabilidade, gap).
+# Se o tratamento dos dados mudar, REVISE este valor depois de rodar a seção 7.
+K_PRINCIPAL  <- 2
+K_COMPARACAO <- 2:6          # soluções comparadas na seção 7.3
+K_ALT        <- 3            # solução alternativa detalhada no Apêndice A
+K_SENS       <- c(2, 3)      # soluções usadas nas análises de sensibilidade
+K_CTX        <- c(2, 3)      # soluções do desenho alternativo (seção 11)
+
+# Regra de decisão declarada ANTES de olhar a interpretação dos grupos.
+# Dentre as soluções cujo menor grupo tem pelo menos
+# TAM_MIN_PCT % dos municípios e cujos grupos têm similaridade de Jaccard média
+# (reamostragem) de pelo menos JACCARD_MIN, escolhe-se a de maior silhueta média.
+TAM_MIN_PCT <- 5
+JACCARD_MIN <- 0.60          # Hennig (2007): < 0,60 grupo instável; > 0,75 estável
+
+#Tratamento de assimetria e extremos
+CORTE_EXTREMO <- 3           # |z| >= 3 na escala original marca valor extremo
+PERC_WINSOR   <- c(0.01, 0.99)
+
+# Critério mínimo de confiabilidade (análise de sensibilidade).
+# Os cortes abaixo correspondem aproximadamente aos percentis 1 e 2 das
+# distribuições de cobertura (seção 1.4)
+COBERTURA_VALOR_MIN        <- 80
+COBERTURA_CONTRATACOES_MIN <- 50
+# Número de contratações por município. Utilizado nas seções 3.3 e 10.
+COL_N_CONTRATACOES <- "qtd_contratacoes_classificaveis"
+N_CONTRATACOES_MIN <- 20
+
+# Reamostragens
+B_BOOT <- 200                # clusterboot (estabilidade)
+B_GAP  <- 100                # estatística gap
+
+# Pontos de corte (em desvios-padrão) para descrever perfis
+CORTES_Z <- c(-1, -0.5, 0.5, 1)
+NOMES_FAIXAS <- c("muito abaixo", "abaixo", "próximo da média", "acima", "muito acima")
+
+PALETA <- c("#0072B2", "#009E73", "#D55E00", "#CC79A7", "#E69F00", "#56B4E9")
+
+# Vírgula decimal nos gráficos e impressões (padrão brasileiro)
+options(OutDec = ",")
+
+# Pacotes necessários
+pacotes <- c("cluster", "mclust", "fpc", "knitr", "kableExtra")
+faltam <- pacotes[!vapply(pacotes, requireNamespace, logical(1), quietly = TRUE)]
+if (length(faltam) > 0) {
+  stop("Instale os pacotes: ", paste(faltam, collapse = ", "),
+       "  -> install.packages(c(", paste0('"', faltam, '"', collapse = ", "), "))")
+}
+```
+
+```{r funcoes}
+# ------------------------------------------------------------
+# FUNÇÕES AUXILIARES
+# ------------------------------------------------------------
+
+# Formatação numérica no padrão brasileiro (ponto de milhar, vírgula decimal)
+fmt <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = ".", decimal.mark = ",")
+fmt_p <- function(p) ifelse(p < 0.001, "< 0,001", fmt(p, 3))
+
+# Tabela padronizada para HTML e PDF.
+# legenda em português (lang: pt-BR no cabeçalho),
+# fonte ao final, ajuste à largura da página (scale_down) e sem CSS exclusivo de HTML.
+#   larguras: (opcional) vetor com a largura de cada coluna em cm, para tabelas com
+#   texto longo (dicionário, indicadores). Só tem efeito no PDF.
+N_TABELAS <- 0   # contador para dar um rótulo único a cada tabela (evita aviso do LaTeX)
+tab <- function(df, caption, align = NULL, fonte = TRUE, longa = FALSE, larguras = NULL, ...) {
+  saida <- if (knitr::is_latex_output()) "latex" else "html"
+  N_TABELAS <<- N_TABELAS + 1
+  # No LaTeX, o símbolo % inicia um comentário e precisa ser escapado na legenda
+  if (saida == "latex") caption <- gsub("%", "\\%", caption, fixed = TRUE)
+  k <- knitr::kable(df, format = saida, row.names = FALSE, caption = caption,
+                    align = align, booktabs = TRUE, longtable = longa,
+                    label = paste0("t", N_TABELAS), ...)
+  if (longa) {
+    kableExtra::kable_styling(k, position = "center", full_width = FALSE,
+                              latex_options = "repeat_header", font_size = 8)
+  } else {
+    if (!is.null(larguras) && saida == "latex") {
+      for (j in seq_along(larguras)) {
+        k <- kableExtra::column_spec(k, j, width = paste0(larguras[j], "cm"))
+      }
+    }
+    k <- kableExtra::kable_styling(k, position = "center", full_width = FALSE,
+                                   latex_options = c("scale_down", "hold_position"),
+                                   font_size = if (is.null(larguras)) NULL else 8)
+    if (fonte) {
+      k <- kableExtra::footnote(k, general = "Fonte: elaboração própria.",
+                                general_title = "", footnote_as_chunk = TRUE)
+    }
+    k
+  }
+}
+
+# Coeficiente de assimetria (terceiro momento padronizado)
+assimetria <- function(x) mean((x - mean(x))^3) / sd(x)^3
+
+# Winsorização: substitui valores abaixo/acima dos percentis escolhidos pelos próprios percentis
+winsorizar <- function(x, p = PERC_WINSOR) {
+  q <- quantile(x, p, na.rm = TRUE)
+  pmin(pmax(x, q[1]), q[2])
+}
+
+# Procedimento único e reutilizável: padroniza, calcula as
+# distâncias euclidianas, aplica Ward (ward.D2), corta em k grupos e calcula a
+# silhueta. Usado na solução principal e em TODAS as análises de sensibilidade.
+# 'pesos' (opcional) reproduz uma ponderação das variáveis nas distâncias.
+rodar_ward <- function(df, vars, k, pesos = NULL) {
+  z <- scale(df[, vars, drop = FALSE])
+  if (!is.null(pesos)) z <- sweep(z, 2, sqrt(pesos), "*")
+  d  <- dist(z, method = "euclidean")
+  hc <- hclust(d, method = "ward.D2")
+  g  <- cutree(hc, k = k)
+  s  <- cluster::silhouette(g, d)
+  list(z = z, d = d, hc = hc, cluster = g, sil = s,
+       sil_media = mean(s[, "sil_width"]), tamanhos = table(g))
+}
+
+# Mediana [Q1; Q3] formatada
+med_iqr <- function(x, d = 1) {
+  q <- quantile(x, c(.25, .5, .75), na.rm = TRUE)
+  paste0(fmt(q[2], d), " [", fmt(q[1], d), "; ", fmt(q[3], d), "]")
+}
+
+# Descrição automática dos perfis: indicadores com |z médio| >= corte são destacados.
+# 'perfil' = médias dos z-scores por cluster (coluna Cluster + indicadores); 'n' = tamanhos.
+descrever_perfis <- function(perfil, n, corte = 0.5) {
+  for (j in seq_len(nrow(perfil))) {
+    zj <- unlist(perfil[j, VARS])
+    txt <- function(sel) {
+      if (any(sel)) paste0(ROT_CURTO[VARS][sel], " (z = ", fmt(zj[sel]), ")", collapse = "; ")
+      else "nenhum indicador"
+    }
+    cat(sprintf("- **Cluster %d** (%d municípios; %s%%): acima da média em %s; abaixo da média em %s.\n",
+                perfil$Cluster[j], n[j], fmt(100 * n[j] / sum(n), 1),
+                txt(zj >= corte), txt(zj <= -corte)))
+  }
+}
+
+# Reordena os rótulos dos grupos pelo nível médio dos indicadores padronizados
+# (apenas para facilitar a leitura: 1 = menor nível).
+ordenar_grupos <- function(g, z) {
+  m <- tapply(rowMeans(z), g, mean)
+  as.integer(factor(g, levels = names(sort(m)), labels = seq_along(m)))
+}
+```
+
+# 1. Preparação da base analítica
+
+## 1.1 Importação da base
+
+Este arquivo reúne os procedimentos e os cálculos estatísticos do TCC, a partir da base analítica previamente construída e validada no DuckDB. A base foi formada pela consolidação, tratamento e integração de dados de fontes oficiais, organizados na arquitetura de medalhão: a camada Bronze guarda os dados originais; a Silver, o tratamento, a padronização e a verificação de consistência; e a Gold, as informações agregadas e integradas por município. O resultado é o arquivo `r ARQUIVO_BASE`, cuja versão final foi concluída em 24/10/2026, a partir dos dados do TCEMG extraídos em 12/08/2026.
+
+```{r importacao_base}
+# 'encoding = "UTF-8"' (e não 'fileEncoding') evita erro de leitura em computadores
+# cujo idioma do sistema não é UTF-8 (comum em servidores e no Windows).
+dados <- read.csv(ARQUIVO_BASE, stringsAsFactors = FALSE, encoding = "UTF-8")
+
+# O código IBGE é um identificador, não uma variável numérica
+dados$cod_municipio <- as.character(dados$cod_municipio)
+
+stopifnot(all(c("cod_municipio", "nome_municipio", VARS,
+                "cobertura_valor", "cobertura_contratacoes",
+                "populacao_2025", "vinculos_formais_2025") %in% names(dados)))
+dim(dados)
+```
+
+## 1.2 Estrutura da base e dicionário de dados
+
+A base tem **`r nrow(dados)` observações e `r ncol(dados)` variáveis**. O dicionário abaixo descreve todas as colunas e indica como cada uma é usada.
+
+```{r dicionario}
+# Dicionário de dados da base.
+dicionario <- data.frame(
+  Variavel = c("cod_municipio", "nome_municipio", "perc_valor_local",
+               "perc_contratacoes_locais", "cobertura_valor",
+               "cobertura_contratacoes", "rendimento_pc_2022", "populacao_2025",
+               "vinculos_formais_2025", "vinculos_formais_1000hab", "pib_pc_2023"),
+  Descricao = c(
+    "Código IBGE do município (identificador)",
+    "Nome do município",
+    "% do valor das contratações classificáveis feito com fornecedores locais",
+    "% da quantidade de contratações classificáveis feita com fornecedores locais",
+    "% do valor contratado com município do fornecedor identificado",
+    "% das contratações com município do fornecedor identificado",
+    "Rendimento domiciliar per capita (em reais)",
+    "População do município",
+    "Número de vínculos formais de trabalho",
+    "Vínculos formais por mil habitantes (vínculos / população x 1.000)",
+    "PIB per capita (em reais)"),
+  Fonte = c(
+    "IBGE", 
+    "IBGE",
+    "Elaboração própria, com dados do TCE-MG (2025) e Receita Federal (CNPJ, dez./2025)",
+    "Elaboração própria, com dados do TCE-MG (2025) e Receita Federal (CNPJ, dez./2025)",
+    "Elaboração própria, com dados do TCE-MG (2025) e Receita Federal (CNPJ, dez./2025)",
+    "Elaboração própria, com dados do TCE-MG (2025) e Receita Federal (CNPJ, dez./2025)",
+    "IBGE, Censo Demográfico 2022",
+    "IBGE, Estimativas da População, 1º jul. 2025 (IBGE, 2025c)",
+    "MTE, Novo Caged — Estoque de Referência de 2026, posição dez./2025 (Brasil, 2026)",
+    "Elaboração própria com dados do MTE (dez./2025) e população estimada de 2025 (IBGE, 2025c)",
+    "IBGE, Produto Interno Bruto dos Municípios, ano de referência 2023 (IBGE, 2025d)"),
+  Uso = c("Identificação",
+          "Identificação",
+          "Indicador do agrupamento",
+          "Indicador do agrupamento",
+          "Controle de qualidade e sensibilidade",
+          "Controle de qualidade e sensibilidade",
+          "Indicador do agrupamento",
+          "Caracterização dos grupos (porte)",
+          "Cálculo do indicador de vínculos",
+          "Indicador do agrupamento",
+          "Indicador do agrupamento"),
+  stringsAsFactors = FALSE
+)
+# Colunas que venham a ser acrescentadas à base (ex.: número de contratações)
+extras <- setdiff(names(dados), dicionario$Variavel)
+if (length(extras) > 0) {
+  desc_extra <- ifelse(extras == COL_N_CONTRATACOES,
+                       "Número de contratações classificáveis do município",
+                       "[]")
+  uso_extra <- ifelse(extras == COL_N_CONTRATACOES,
+                      "Base de cálculo do percentual de contratações locais e avaliação da confiabilidade dos percentuais", "[]")
+  
+  # Descrição dos demais campos acrescentados à base
+  desc_extra[extras == "qtd_contratacoes_locais"] <-
+  "Número de contratações com fornecedores locais"
+
+  desc_extra[extras == "vlr_contratacoes_locais"] <-
+  "Valor total contratado com fornecedores locais (em reais)"
+
+  desc_extra[extras == "vlr_contratacoes_classificaveis"] <-
+  "Valor total das contratações com localização do fornecedor identificada (em reais)"
+  # Finalidade dos demais campos acrescentados à base
+  uso_extra[extras == "qtd_contratacoes_locais"] <-
+  "Cálculo da participação dos fornecedores locais na quantidade de contratações"
+
+  uso_extra[extras == "vlr_contratacoes_locais"] <-
+  "Cálculo da participação dos fornecedores locais no valor contratado"
+
+  uso_extra[extras == "vlr_contratacoes_classificaveis"] <-
+  "Base de cálculo do percentual do valor contratado localmente"
+
+  # Fonte das variáveis adicionais de contratações
+  fonte_compras <- paste0(
+    "Elaboração própria, com dados do TCE-MG (2025) ",
+    "e Receita Federal, CNPJ (dez./2025)"
+  )
+
+  variaveis_compras <- c(
+    "qtd_contratacoes_locais",
+    "qtd_contratacoes_classificaveis",
+    "vlr_contratacoes_locais",
+    "vlr_contratacoes_classificaveis"
+  )
+
+  fonte_extra <- ifelse(
+    extras %in% variaveis_compras,
+    fonte_compras,
+    "[]"
+  )
+  
+  
+  dicionario <- rbind(dicionario,
+                      data.frame(Variavel = extras, Descricao = desc_extra,
+                                 Fonte = fonte_extra, Uso = uso_extra,
+                                 stringsAsFactors = FALSE))
+}
+dicionario <- dicionario[match(names(dados), dicionario$Variavel), ]
+stopifnot(!anyNA(dicionario$Variavel))
+
+tab(dicionario, "Dicionário de dados da base analítica", align = "llll", fonte = FALSE,
+    larguras = c(3.6, 5.6, 3.8, 2.8))
+
+# Confere se o indicador de vínculos corresponde a vínculos / população x 1.000
+stopifnot(max(abs(dados$vinculos_formais_2025 / dados$populacao_2025 * 1000 -
+                    dados$vinculos_formais_1000hab)) < 1e-6)
+```
+
+## 1.3 Conferência da unidade de análise
+
+A unidade de análise é o município; cada código deve aparecer uma única vez.
+
+```{r unidade_analise}
+c(numero_linhas = nrow(dados),
+  municipios_distintos = length(unique(dados$cod_municipio)))
+stopifnot(nrow(dados) == length(unique(dados$cod_municipio)))
+```
+
+Há `r nrow(dados)` registros e `r length(unique(dados$cod_municipio))` municípios distintos, sem duplicidade. Minas Gerais tem 853 municípios, mas a base de contratos do Tribunal de Contas do Estado de Minas Gerais (TCEMG) de 2025 não traz registros para Antônio Prado de Minas, São José da Safira e São João do Paraíso; a base analítica compreende, portanto, os `r nrow(dados)` municípios com contratos na fonte.
+
+## 1.4 Cobertura da identificação do município do fornecedor
+
+Só entram nos indicadores de compras locais as contratações com fornecedor identificado por **CNPJ**; contratos com CPF ficam de fora, porque o município do fornecedor pessoa física não pôde ser identificado de forma consistente. Mesmo entre os CNPJ, nem sempre se identificou o município. Por isso a base traz duas medidas de cobertura, por **quantidade** e por **valor**. Elas servem como controle de qualidade e para a análise de sensibilidade (seção 10); **não** participam da formação dos clusters.
+
+```{r cobertura_descritiva}
+cob <- dados[, c("cobertura_valor", "cobertura_contratacoes")]
+tabela_cobertura <- data.frame(
+  Indicador = c("Cobertura por valor contratado (%)", "Cobertura por quantidade de contratações (%)"),
+  N = colSums(!is.na(cob)),
+  Media = sapply(cob, mean), Mediana = sapply(cob, median),
+  Minimo = sapply(cob, min), P1 = sapply(cob, quantile, 0.01),
+  P5 = sapply(cob, quantile, 0.05), Maximo = sapply(cob, max)
+)
+tabela_cobertura[, -(1:2)] <- lapply(tabela_cobertura[, -(1:2)], fmt)
+
+# Estes percentis fundamentam os cortes de cobertura
+# usados na análise de sensibilidade (COBERTURA_*_MIN, na seção 0).
+tab(tabela_cobertura, "Estatísticas descritivas das medidas de cobertura",
+    col.names = c("Indicador", "N", "Média", "Mediana", "Mínimo", "P1", "P5", "Máximo"),
+    align = "lcccccc")
+```
+
+A média atribui o mesmo peso a cada município, independentemente da quantidade ou do valor de suas contratações. A cobertura por valor é alta na maior parte dos municípios (mediana de `r fmt(median(dados$cobertura_valor))`%), mas cai a `r fmt(min(dados$cobertura_valor))`% no pior caso; por quantidade, a mediana é de `r fmt(median(dados$cobertura_contratacoes))`% e o mínimo é de `r fmt(min(dados$cobertura_contratacoes))`%.
+
+# 2. Seleção e verificação dos indicadores
+
+## 2.1 Seleção dos indicadores
+
+A análise usa cinco indicadores: dois de participação de fornecedores locais nas compras públicas e três de caracterização socioeconômica. Considera-se **fornecedor local** o estabelecimento do CNPJ contratado situado no mesmo município do órgão ou entidade contratante.
+
+```{r selecao_indicadores}
+# Fonte, ano e justificativa de cada indicador.
+indicadores <- data.frame(
+  Indicador = c("perc_valor_local", "perc_contratacoes_locais", "rendimento_pc_2022",
+                "vinculos_formais_1000hab", "pib_pc_2023"),
+  Dimensao = c(rep("Compras locais", 2), rep("Contexto socioeconômico", 3)),
+  Descricao = c(
+    "% do valor das contratações classificáveis com fornecedores locais",
+    "% da quantidade de contratações classificáveis com fornecedores locais",
+    "Rendimento domiciliar per capita do município",
+    "Vínculos formais de trabalho por mil habitantes (intensidade do mercado formal; não equivale a pessoas ocupadas)",
+    "Produto Interno Bruto per capita do município"),
+ 
+   FonteAno = c(
+  "TCE-MG, contratos de 2025; Receita Federal, CNPJ, dez./2025.",
+  "TCE-MG, contratos de 2025; Receita Federal, CNPJ, dez./2025.",
+  "IBGE, Censo Demográfico 2022",
+  "MTE, posição dez./2025 (BRASIL, 2026); IBGE, população estimada de 2025 (IBGE, 2025c).",
+  "IBGE, PIB dos Municípios, 2023 (IBGE, 2025d)"
+),
+  Justificativa = c(
+    "Mensurar a participação financeira dos fornecedores locais nas contratações públicas (JANKOVSKI, 2025).",
+    "Mensurar a frequência das contratações locais (COSTA; TERRA, 2019; FRANKLIN; MOURA, 2025).",
+    "Caracterizar as condições de renda da população residente (JANKOVSKI, 2025).",
+    "Caracterizar a intensidade relativa do mercado formal de trabalho (JANKOVSKI, 2025).",
+    "Caracterizar a atividade econômica municipal por habitante (JANKOVSKI, 2025)."),
+    stringsAsFactors = FALSE
+)
+tab(indicadores, "Indicadores utilizados na análise de agrupamentos",
+    align = "lllll", fonte = FALSE, larguras = c(3.5, 2.1, 4.0, 1.9, 4.4))
+```
+
+## 2.2 Valores ausentes
+
+A análise de agrupamentos exige informações completas nas variáveis usadas.
+
+```{r valores_ausentes}
+ausentes <- colSums(is.na(dados[VARS]))
+tab(data.frame(Indicador = names(ausentes), Valores_ausentes = as.integer(ausentes)),
+    "Valores ausentes nos indicadores selecionados",
+    col.names = c("Indicador", "Valores ausentes"), align = "lc")
+stopifnot(sum(ausentes) == 0)
+```
+
+Não há valores ausentes nos cinco indicadores; os `r nrow(dados)` municípios foram mantidos, sem exclusão nem imputação.
+
+# 3. Descrição e diagnóstico dos indicadores
+
+## 3.1 Estatísticas descritivas
+
+```{r descritivas}
+descr <- data.frame(
+  Indicador = unname(ROTULOS[VARS]),
+  N = sapply(dados[VARS], function(x) sum(!is.na(x))),
+  Media = sapply(dados[VARS], mean), DP = sapply(dados[VARS], sd),
+  Mediana = sapply(dados[VARS], median),
+  Minimo = sapply(dados[VARS], min), Maximo = sapply(dados[VARS], max),
+  Assimetria = sapply(dados[VARS], assimetria)
+)
+descr[, -(1:2)] <- lapply(descr[, -(1:2)], fmt)
+tab(descr, "Estatísticas descritivas dos indicadores selecionados",
+    col.names = c("Indicador", "N", "Média", "Desvio-padrão", "Mediana",
+                  "Mínimo", "Máximo", "Assimetria"),
+    align = "lrrrrrrr")
+```
+
+Os indicadores têm escalas muito diferentes: os percentuais de compras locais variam de `r fmt(min(dados$perc_valor_local), 0)`% a `r fmt(max(dados$perc_valor_local), 0)`%, enquanto o PIB per capita vai de `r fmt(min(dados$pib_pc_2023), 0)` a `r fmt(max(dados$pib_pc_2023), 0)` reais. Por isso os indicadores serão padronizados (seção 4). Chama atenção a assimetria positiva, muito forte no PIB per capita (`r fmt(assimetria(dados$pib_pc_2023))`).
+
+## 3.2 Distribuição e valores extremos
+
+```{r diagnostico_distribuicao, fig.cap = "Distribuição dos indicadores socioeconômicos na escala original. Fonte: elaboração própria."}
+# Histogramas, maiores valores com o nome do
+# município e medida de assimetria, antes de qualquer transformação.
+par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+for (v in VARS_SOCIO) {
+  hist(dados[[v]], breaks = 40, col = "grey80", border = "white",
+       main = ROT_CURTO[v], xlab = "", ylab = "Municípios")
+}
+par(mfrow = c(1, 1))
+```
+
+```{r maiores_valores}
+# Dez maiores valores de cada indicador socioeconômico, com o nome do município
+maiores <- do.call(cbind, lapply(VARS_SOCIO, function(v) {
+  o <- order(-dados[[v]])[1:10]
+  setNames(data.frame(dados$nome_municipio[o], fmt(dados[[v]][o], 1)),
+           c(paste0(ROT_CURTO[v], ": município"), "valor"))
+}))
+tab(maiores, "Dez maiores valores de cada indicador socioeconômico", align = "lrlrlr")
+```
+
+```{r extremos_contagem}
+# Municípios extremos (|z| >= CORTE_EXTREMO na escala original) e em quantos indicadores
+z_original <- scale(dados[VARS])
+n_extremos <- rowSums(abs(z_original) >= CORTE_EXTREMO)
+table(`Indicadores extremos por município` = n_extremos)
+
+```
+
+Dos `r nrow(dados)` municípios, `r sum(n_extremos >= 1)` têm pelo menos um indicador a `r CORTE_EXTREMO` desvios-padrão ou mais da média, e `r sum(n_extremos >= 2)` são extremos em dois ou mais indicadores. O padrão assimétrico e os extremos têm consequência direta: o z-score muda apenas a escala e a origem, não a forma da distribuição, e poucos municípios muito atípicos passam a dominar as distâncias e a formar um grupo próprio. Em municípios pequenos, um PIB per capita muito alto costuma refletir uma atividade pontual (indústria, mineração, logística) e não a renda da população. Esses casos são identificados, junto com o cluster de cada um, na seção 9.6.
+
+## 3.3 Qualidade dos indicadores de compras locais
+
+```{r qualidade_compras}
+#Tamanho do problema dos percentuais extremos.
+
+extremos_pct <- dados[dados$perc_valor_local %in% c(0, 100) |
+                        dados$perc_contratacoes_locais %in% c(0, 100),
+                      c("nome_municipio", "populacao_2025", "qtd_contratacoes_classificaveis", "perc_valor_local",
+                        "perc_contratacoes_locais", "cobertura_valor")]
+extremos_pct[, 2:3] <- lapply(extremos_pct[, 2:3], fmt, 0)
+extremos_pct[, 4:6] <- lapply(extremos_pct[, 4:6], fmt)
+tab(extremos_pct, "Municípios com percentual de compras locais igual a 0% ou 100%",
+    col.names = c("Município", "População", "Contratações classificáveis", "% valor local", "% contratações locais", "Cobertura valor (%)"),
+    align = "lrrrrr")
+
+```
+
+Apenas `r nrow(extremos_pct)` municípios têm 0% ou 100% de compras locais; o problema dos percentuais extremos é, portanto, pequeno nesta base. A questão mais ampla é a **confiabilidade** de percentuais calculados sobre poucos contratos. A base analítica contém o número de contratações classificáveis por município, permitindo examinar diretamente a variabilidade dos percentuais de compras locais segundo o volume de contratações. A análise por faixas populacionais é mantida como caracterização complementar.
+
+```{r variabilidade_populacao}
+faixa_pop <- cut(dados$populacao_2025, c(0, 5000, 10000, 20000, 50000, Inf),
+                 labels = c("até 5 mil", "5 a 10 mil", "10 a 20 mil", "20 a 50 mil", "mais de 50 mil"),
+                 include.lowest = TRUE)
+var_pop <- do.call(rbind, lapply(levels(faixa_pop), function(f) {
+  s <- dados[faixa_pop == f, ]
+  data.frame(Faixa = f, N = nrow(s),
+             M1 = fmt(mean(s$perc_valor_local)), D1 = fmt(sd(s$perc_valor_local)),
+             M2 = fmt(mean(s$perc_contratacoes_locais)), D2 = fmt(sd(s$perc_contratacoes_locais)),
+             Cob = fmt(median(s$cobertura_contratacoes)))
+}))
+tab(var_pop, "Compras locais e cobertura por faixa de população",
+    col.names = c("População", "N", "Média % valor", "DP % valor",
+                  "Média % contratações", "DP % contratações", "Mediana cobertura contratações (%)"),
+    align = "lcrrrrr")
+```
+
+```{r variabilidade_n_contratacoes, eval = COL_N_CONTRATACOES %in% names(dados)}
+# Executa apenas se a base tiver o número de contratações por município.
+
+limites <- unique(quantile(
+  dados[[COL_N_CONTRATACOES]],
+  0:4 / 4
+))
+
+# Converte os limites para texto sem notação científica
+limites_txt <- format(limites, scientific = FALSE, trim = TRUE)
+
+# Monta os rótulos dos intervalos
+rotulos <- paste0(
+  "(", head(limites_txt, -1), ",", tail(limites_txt, -1), "]"
+)
+rotulos[1] <- paste0("[", limites_txt[1], ",", limites_txt[2], "]")
+
+faixa_n <- cut(
+  dados[[COL_N_CONTRATACOES]],
+  breaks = limites,
+  labels = rotulos,
+  include.lowest = TRUE
+)
+
+
+var_n <- do.call(rbind, lapply(levels(faixa_n), function(f) {
+  s <- dados[faixa_n == f, ]
+  data.frame(Faixa = f, N = nrow(s), M = fmt(mean(s$perc_valor_local)), D = fmt(sd(s$perc_valor_local)))
+}))
+tab(var_n, "Compras locais por faixa do número de contratações",
+    col.names = c("Nº de contratações", "N", "Média % valor", "DP % valor"), align = "lcrr")
+```
+
+```{r vinculos_acima_500}
+# Municípios com muitos vínculos por mil habitantes.
+# Confere o denominador (população) e mostra por que o indicador pode passar de 1.000.
+vinc_alto <- dados[dados$vinculos_formais_1000hab > 500,
+                   c("nome_municipio", "populacao_2025", "vinculos_formais_2025", "vinculos_formais_1000hab")]
+vinc_alto <- vinc_alto[order(-vinc_alto$vinculos_formais_1000hab), ]
+vinc_alto[, 2:3] <- lapply(vinc_alto[, 2:3], fmt, 0)
+vinc_alto[, 4] <- fmt(vinc_alto[, 4], 1)
+tab(vinc_alto, "Municípios com mais de 500 vínculos formais por mil habitantes",
+    col.names = c("Município", "População 2025", "Vínculos formais 2025", "Vínculos por mil hab."),
+    align = "lrrr")
+```
+
+O indicador de vínculos foi recalculado (vínculos ÷ população × 1.000) e coincide com o da base. Em `r sum(dados$vinculos_formais_1000hab > 500)` municípios ele ultrapassa 500 e, em `r sum(dados$vinculos_formais_1000hab > 1000)`, passa de 1.000, isto é, há mais vínculos do que habitantes. Isso é possível porque os vínculos podem ser ocupados por trabalhadores que moram em outros municípios (e um trabalhador pode ter mais de um vínculo), de modo que o indicador mede a intensidade do mercado formal **no** município, não a ocupação **dos** residentes. A transformação logarítmica (seção 4) reduz o efeito desses casos.
+
+# 4. Tratamento de assimetria e padronização
+
+## 4.1 Transformação logarítmica
+
+```{r tratamento}
+# Tratamento PRINCIPAL: logaritmo do rendimento, dos vínculos e do PIB per capita,
+# seguido de nova padronização. Os percentuais de compras locais (limitados entre 0 e
+# 100) permanecem na escala original. Como análise de sensibilidade, a seção 10 usa a
+# winsorização (e outras alternativas). Todos os valores são positivos, então o log existe.
+stopifnot(all(dados[VARS_SOCIO] > 0))
+
+dados_trat <- dados
+dados_trat[VARS_SOCIO] <- lapply(dados[VARS_SOCIO], log)
+
+assim <- data.frame(
+  Indicador = unname(ROTULOS[VARS]),
+  Antes = sapply(dados[VARS], assimetria),
+  Depois = sapply(dados_trat[VARS], assimetria),
+  ZmaxAntes = sapply(dados[VARS], function(x) max(scale(x))),
+  ZmaxDepois = sapply(dados_trat[VARS], function(x) max(scale(x)))
+)
+assim[, -1] <- lapply(assim[, -1], fmt)
+tab(assim, "Assimetria e maior valor padronizado, antes e depois do tratamento",
+    col.names = c("Indicador", "Assimetria (original)", "Assimetria (tratado)",
+                  "Maior z (original)", "Maior z (tratado)"),
+    align = "lcccc")
+```
+
+```{r histogramas_antes_depois, fig.cap = "Indicadores socioeconômicos antes (acima) e depois (abaixo) da transformação logarítmica. Fonte: elaboração própria.", fig.height = 6.5}
+par(mfrow = c(2, 3), mar = c(4, 4, 3, 1))
+for (v in VARS_SOCIO) {
+  hist(dados[[v]], breaks = 40, col = "grey80", border = "white",
+       main = paste("Original:", ROT_CURTO[v]), xlab = "", ylab = "Municípios")
+}
+for (v in VARS_SOCIO) {
+  hist(dados_trat[[v]], breaks = 40, col = "#9ecae1", border = "white",
+       main = paste("Logaritmo:", ROT_CURTO[v]), xlab = "", ylab = "Municípios")
+}
+par(mfrow = c(1, 1))
+```
+
+O logaritmo reduz a assimetria dos três indicadores socioeconômicos e limita o maior valor padronizado dos indicadores socioeconômicos de `r fmt(max(sapply(dados[VARS_SOCIO], function(x) max(scale(x)))), 1)` para `r fmt(max(sapply(dados_trat[VARS_SOCIO], function(x) max(scale(x)))), 1)` desvios-padrão. Os indicadores de compras locais não foram transformados.
+
+## 4.2 Padronização pelo z-score
+
+As variáveis têm unidades diferentes (percentuais e valores monetários). Sem padronização, as de maior magnitude numérica dominariam o cálculo das distâncias. O z-score expressa cada valor em desvios-padrão em relação à média da variável, de modo que 1 desvio-padrão tem a mesma referência em qualquer indicador.
+
+```{r padronizacao_zscore}
+dados_z <- scale(dados_trat[VARS])
+
+# Verificações (condensadas): média 0 e desvio-padrão 1 em cada variável
+stopifnot(max(abs(colMeans(dados_z))) < 1e-10,
+          all(abs(apply(dados_z, 2, sd) - 1) < 1e-10))
+```
+
+Após a padronização, a maior média absoluta é `r format(max(abs(colMeans(dados_z))), digits = 2)` (zero, a menos de erro numérico) e todos os desvios-padrão são iguais a 1.
+
+# 5. Correlação entre os indicadores e peso das dimensões
+
+## 5.1 Matriz de correlação
+
+```{r correlacao}
+# Spearman (baseada em postos) é a mais robusta
+# a extremos e não muda com o logaritmo; Pearson é calculada sobre os dados tratados,
+# que são os que entram nas distâncias.
+mat_corr <- function(m) {
+  m <- round(m, 2)
+  out <- as.data.frame(apply(m, 2, fmt))
+  cbind(Indicador = unname(ROT_CURTO[rownames(m)]), out)
+}
+cor_spear <- cor(dados[VARS], method = "spearman")
+cor_pears <- cor(dados_trat[VARS], method = "pearson")
+
+tab(mat_corr(cor_spear), "Correlação de Spearman entre os indicadores",
+    col.names = c("", unname(ROT_CURTO[VARS])), align = "lccccc")
+tab(mat_corr(cor_pears), "Correlação de Pearson entre os indicadores (após o tratamento)",
+    col.names = c("", unname(ROT_CURTO[VARS])), align = "lccccc")
+```
+
+Os dois indicadores de compras locais se correlacionam moderadamente entre si (Spearman de `r fmt(cor_spear[1, 2])`), e os três socioeconômicos se correlacionam fortemente (de `r fmt(min(cor_spear[3:5, 3:5][upper.tri(cor_spear[3:5, 3:5])]))` a `r fmt(max(cor_spear[3:5, 3:5][upper.tri(cor_spear[3:5, 3:5])]))`). Já a correlação **entre** as duas dimensões é fraca (no máximo `r fmt(max(abs(cor_spear[1:2, 3:5])))`): municípios com contexto mais favorável não são, em regra, os que mais compram localmente.
+
+## 5.2 Peso implícito de cada dimensão
+
+```{r pesos_dimensoes}
+# Quanto cada dimensão pesa nas distâncias.
+# Peso nominal: 3/5 para o contexto socioeconômico e 2/5 para as compras locais.
+# Como as variáveis de cada bloco são correlacionadas, a variância do bloco se concentra
+# em uma direção (o 1º autovalor), que domina as primeiras fusões do método de Ward.
+pca_socio   <- prcomp(dados_z[, VARS_SOCIO])
+pca_compras <- prcomp(dados_z[, VARS_COMPRAS])
+
+pesos_tab <- data.frame(
+  Bloco = c("Contexto socioeconômico", "Compras locais"),
+  Variaveis = c(length(VARS_SOCIO), length(VARS_COMPRAS)),
+  PesoNominal = fmt(100 * c(length(VARS_SOCIO), length(VARS_COMPRAS)) / length(VARS), 0),
+  Autovalor1 = fmt(c(pca_socio$sdev[1]^2, pca_compras$sdev[1]^2)),
+  Explicada1 = fmt(100 * c(pca_socio$sdev[1]^2 / sum(pca_socio$sdev^2),
+                           pca_compras$sdev[1]^2 / sum(pca_compras$sdev^2)), 1)
+)
+tab(pesos_tab, "Peso nominal e concentração da variância em cada bloco de indicadores",
+    col.names = c("Bloco", "Variáveis", "Peso nominal (%)", "1º autovalor",
+                  "Variância explicada pelo 1º componente (%)"),
+    align = "lcccc")
+
+# Cargas do 1º componente do bloco socioeconômico (confira o sinal antes de interpretar)
+round(pca_socio$rotation[, 1], 2)
+```
+
+Cada bloco se resume, na prática, a uma dimensão: o 1º componente explica `r fmt(100 * pca_socio$sdev[1]^2 / sum(pca_socio$sdev^2), 0)`% da variância do bloco socioeconômico e `r fmt(100 * pca_compras$sdev[1]^2 / sum(pca_compras$sdev^2), 0)`% da de compras locais. Como o bloco socioeconômico tem 3 variáveis (peso nominal de 60%) e um 1º autovalor maior (`r fmt(pca_socio$sdev[1]^2)` contra `r fmt(pca_compras$sdev[1]^2)`), **a solução principal, com as cinco variáveis, dá mais peso ao contexto socioeconômico**. Esse é o peso implícito declarado para a solução principal. Duas alternativas são testadas na seção 10: pesos iguais para as duas dimensões (50% e 50%) e o resumo do bloco socioeconômico em um componente principal.
+
+# 6. Distâncias e agrupamento hierárquico de Ward
+
+A distância euclidiana entre os municípios $i$ e $j$, calculada sobre os indicadores padronizados, é
+$$d_{ij}=\sqrt{\sum_{k=1}^{5}(z_{ik}-z_{jk})^2}.$$
+Quanto menor a distância, mais parecidos os perfis. O método de Ward parte de cada município como um grupo e une, a cada passo, os dois grupos cuja fusão menos aumenta a variabilidade dentro dos grupos.
+
+```{r ward_principal}
+# O agrupamento é refeito com os indicadores
+# tratados (dados_trat), usando o procedimento reutilizável rodar_ward().
+res <- rodar_ward(dados_trat, VARS, k = K_PRINCIPAL)
+n_mun <- nrow(res$z)
+
+# Verificações de consistência: nº de distâncias (n x (n-1) / 2) e de fusões (n - 1)
+stopifnot(length(res$d) == n_mun * (n_mun - 1) / 2,
+          nrow(res$hc$merge) == n_mun - 1)
+c(distancias = length(res$d), fusoes = nrow(res$hc$merge))
+```
+
+Foram calculadas `r fmt(length(res$d), 0)` distâncias e registradas `r nrow(res$hc$merge)` fusões, como esperado para `r n_mun` municípios. Essas fusões registram toda a sequência hierárquica; o número de grupos é definido na seção 7.
+
+# 7. Dendrograma e definição do número de clusters
+
+## 7.1 Dendrograma
+
+```{r dendrograma, fig.cap = "Dendrograma dos municípios de Minas Gerais (método de Ward). Os retângulos marcam o corte da solução principal. Fonte: elaboração própria."}
+# Marca o corte no dendrograma.
+plot(res$hc, labels = FALSE, hang = -1, main = "Dendrograma dos municípios de Minas Gerais",
+     sub = "", xlab = "Municípios", ylab = "Altura de fusão")
+rect.hclust(res$hc, k = K_PRINCIPAL, border = PALETA[seq_len(K_PRINCIPAL)])
+```
+
+## 7.2 Alturas de fusão e seus saltos
+
+```{r alturas_fusao}
+alt <- tail(res$hc$height, 10)
+tab_alt <- data.frame(k = 10:1, altura = fmt(alt, 3), salto = c(fmt(diff(alt), 3), "-"))
+tab(tab_alt, "Dez últimas alturas de fusão e amplitude de altura de cada solução",
+    col.names = c("Número de clusters após a fusão", "Altura", "Salto até a próxima fusão"),
+    align = "ccc")
+```
+
+O "salto" de cada linha indica quanto o corte pode subir na árvore sem mudar o número de grupos. **Atenção ao interpretá-lo**: no método de Ward, a altura de uma fusão depende também do tamanho dos grupos unidos, e não apenas da diferença entre eles. Para o `ward.D2`, a altura é a distância entre os centroides multiplicada por $\sqrt{2n_1n_2/(n_1+n_2)}$. Um salto grande pode, portanto, vir do isolamento de um grupo pequeno e não de uma diferença de perfis tão marcante.
+
+```{r altura_ward_decomposicao}
+# Verifica a decomposição da última fusão (2 grupos -> 1) na solução principal
+g2 <- cutree(res$hc, 2)
+n1 <- sum(g2 == 1); n2 <- sum(g2 == 2)
+c1 <- colMeans(res$z[g2 == 1, ]); c2 <- colMeans(res$z[g2 == 2, ])
+dist_centroides <- sqrt(sum((c1 - c2)^2))
+fator_tamanho <- sqrt(2 * n1 * n2 / (n1 + n2))
+altura_recalculada <- fator_tamanho * dist_centroides
+stopifnot(abs(altura_recalculada - max(res$hc$height)) < 1e-6)
+```
+
+Na última fusão, a distância entre os centroides dos dois grupos é de `r fmt(dist_centroides)` desvios-padrão e o fator de tamanho é `r fmt(fator_tamanho)`; o produto, `r fmt(altura_recalculada)`, reproduz exatamente a altura observada.
+
+## 7.3 Comparação das soluções de 2 a 6 clusters
+
+Como as silhuetas são baixas e os saltos podem ser afetados pelo tamanho dos grupos, a escolha de k combina critérios **independentes entre si**: silhueta média, percentual de silhuetas negativas, tamanho do menor grupo, amplitude de altura, estabilidade por reamostragem (similaridade de Jaccard média de cada grupo, `clusterboot`) e a estatística gap.
+
+```{r comparacao_k}
+set.seed(SEMENTE)
+
+# Estabilidade por reamostragem (bootstrap) para cada k. Pode levar alguns minutos.
+cb_list <- lapply(K_COMPARACAO, function(k) {
+  fpc::clusterboot(res$z, B = B_BOOT, bootmethod = "boot",
+                   clustermethod = fpc::hclustCBI, method = "ward.D2",
+                   k = k, count = FALSE, seed = SEMENTE)
+})
+names(cb_list) <- K_COMPARACAO
+
+# Estatística gap (independente do dendrograma)
+gap_obj <- cluster::clusGap(
+  res$z, K.max = max(K_COMPARACAO) + 2, B = B_GAP,
+  FUNcluster = function(x, k) list(cluster = cutree(hclust(dist(x), "ward.D2"), k)))
+k_gap <- cluster::maxSE(gap_obj$Tab[, "gap"], gap_obj$Tab[, "SE.sim"], method = "firstSEmax")
+
+h <- res$hc$height
+tab_k <- do.call(rbind, lapply(K_COMPARACAO, function(k) {
+  g <- cutree(res$hc, k)
+  s <- cluster::silhouette(g, res$d)
+  data.frame(k = k,
+             menor_n = min(table(g)),
+             menor_pct = 100 * min(table(g)) / n_mun,
+             sil = mean(s[, "sil_width"]),
+             neg = 100 * mean(s[, "sil_width"] < 0),
+             salto = h[n_mun - k + 1] - h[n_mun - k],
+             jacc_min = min(cb_list[[as.character(k)]]$bootmean),
+             gap = gap_obj$Tab[k, "gap"])
+}))
+
+tab_k_exib <- data.frame(
+  k = ifelse(tab_k$k == K_PRINCIPAL, paste0(tab_k$k, " (principal)"), tab_k$k),
+  Menor = paste0(tab_k$menor_n, " (", fmt(tab_k$menor_pct, 1), "%)"),
+  Sil = fmt(tab_k$sil, 4), Neg = fmt(tab_k$neg, 1), Salto = fmt(tab_k$salto),
+  Jacc = fmt(tab_k$jacc_min, 3), Gap = fmt(tab_k$gap, 3)
+)
+tab(tab_k_exib, "Critérios para a escolha do número de clusters",
+    col.names = c("k", "Menor grupo (n e %)", "Silhueta média", "Silhuetas negativas (%)",
+                  "Amplitude de altura", "Jaccard mínimo", "Estatística gap"),
+    align = "lcccccc")
+```
+
+O número de clusters sugerido pela estatística gap (critério `firstSEmax`) é **`r k_gap`**; os valores de gap são muito próximos entre os diferentes k (de `r fmt(min(gap_obj$Tab[K_COMPARACAO, "gap"]), 3)` a `r fmt(max(gap_obj$Tab[K_COMPARACAO, "gap"]), 3)`), o que indica estrutura de grupos fraca.
+
+## 7.4 Decisão sobre o número de clusters
+
+```{r decisao_k}
+# Regra declarada na seção 0 aplicada à tabela.
+stopifnot(K_PRINCIPAL %in% K_COMPARACAO)
+elegivel <- tab_k$menor_pct >= TAM_MIN_PCT & tab_k$jacc_min >= JACCARD_MIN
+k_sugerido <- if (any(elegivel)) tab_k$k[elegivel][which.max(tab_k$sil[elegivel])] else NA
+if (is.na(k_sugerido)) {
+  message("Nenhuma solução atende aos critérios mínimos de tamanho e estabilidade.")
+} else if (k_sugerido != K_PRINCIPAL) {
+  message("ATENÇÃO: a regra sugere k = ", k_sugerido, ", mas K_PRINCIPAL = ", K_PRINCIPAL,
+          ". Revise K_PRINCIPAL na seção 0 ou justifique a divergência no texto.")
+}
+c(k_sugerido_pela_regra = k_sugerido, K_PRINCIPAL = K_PRINCIPAL)
+```
+
+A escolha é um **julgamento explícito**, não uma conclusão estatisticamente inequívoca. A regra declarada (menor grupo com pelo menos `r TAM_MIN_PCT`% dos municípios, similaridade de Jaccard de pelo menos `r fmt(JACCARD_MIN)` em todos os grupos e, entre as elegíveis, maior silhueta média) indica **k = `r k_sugerido`**, que é a solução principal adotada (silhueta média de `r fmt(res$sil_media, 4)`). A solução com k = `r K_ALT` é detalhada no Apêndice A.
+
+```{r diferenca_centroides}
+# O que a solução principal separa de fato?
+# Distância entre os centroides dos dois grupos, indicador por indicador (em z-scores).
+# Só faz sentido quando K_PRINCIPAL = 2.
+if (K_PRINCIPAL == 2) {
+  cen <- aggregate(as.data.frame(res$z), by = list(g = res$cluster), FUN = mean)
+  dif_cen <- abs(unlist(cen[1, VARS] - cen[2, VARS]))
+  dif_compras <- mean(dif_cen[VARS_COMPRAS])
+  dif_socio   <- mean(dif_cen[VARS_SOCIO])
+}
+```
+
+```{r texto_diferenca_centroides, results = "asis", eval = K_PRINCIPAL == 2 && dif_socio > dif_compras}
+cat(sprintf(
+  "**Ressalva sobre o uso de k = 2.** Os dois grupos diferem, em média, %s desvio-padrão nos indicadores de compras locais e %s nos socioeconômicos. Com k = 2, portanto, a divisão separa sobretudo o contexto socioeconômico (municípios de contexto mais e menos favorável) e pouco distingue padrões de compras locais, que é o foco da pergunta de pesquisa. Já k = %d (Apêndice A) tem um grupo com média de %s desvio-padrão em %% valor local, mas é menos estável nas reamostragens (Jaccard mínimo de %s). A solução com k = 2 foi adotada como principal, enquanto a solução com k = 3 é apresentada como alternativa para análise complementar.\n",
+  fmt(dif_compras), fmt(dif_socio), K_ALT,
+  fmt(max(tapply(res$z[, "perc_valor_local"], cutree(res$hc, K_ALT), mean))),
+  fmt(tab_k$jacc_min[tab_k$k == K_ALT])))
+```
+
+# 8. Validação e estabilidade da solução principal
+
+## 8.1 Silhuetas
+
+```{r silhueta_grafico, fig.cap = "Gráfico de silhueta da solução principal. Fonte: elaboração própria.", fig.height = 6}
+plot(res$sil, main = "Gráfico de silhueta da solução principal",
+     xlab = "Largura da silhueta",
+     sub = paste0("Silhueta média geral: ", fmt(res$sil_media, 4)),
+     col = PALETA[seq_len(K_PRINCIPAL)], border = NA, do.n.k = FALSE, do.clus.stat = TRUE)
+```
+
+```{r silhueta_negativa}
+# Quantifica as silhuetas negativas por cluster e no total.
+sil_df <- data.frame(cluster = res$sil[, "cluster"], vizinho = res$sil[, "neighbor"],
+                     sil = res$sil[, "sil_width"])
+sil_cluster <- do.call(rbind, lapply(sort(unique(sil_df$cluster)), function(j) {
+  s <- sil_df[sil_df$cluster == j, ]
+  data.frame(Cluster = j, N = nrow(s), Media = fmt(mean(s$sil), 3),
+             Neg = sum(s$sil < 0), PctNeg = fmt(100 * mean(s$sil < 0), 1))
+}))
+sil_cluster <- rbind(sil_cluster,
+  data.frame(Cluster = "Total", N = nrow(sil_df), Media = fmt(res$sil_media, 3),
+             Neg = sum(sil_df$sil < 0), PctNeg = fmt(100 * mean(sil_df$sil < 0), 1)))
+tab(sil_cluster, "Silhueta média e silhuetas negativas por cluster",
+    col.names = c("Cluster", "Municípios", "Silhueta média", "Silhuetas negativas", "% negativas"),
+    align = "ccccc")
+```
+
+Segundo a escala de Kaufman e Rousseeuw (1990), silhuetas médias entre 0,26 e 0,50 indicam estrutura de grupos **fraca**, possivelmente artificial, e valores de até 0,25 indicam ausência de estrutura substancial. A silhueta média da solução principal (`r fmt(res$sil_media, 4)`) está na faixa fraca. Há `r sum(sil_df$sil < 0)` municípios (`r fmt(100 * mean(sil_df$sil < 0), 1)`%) com silhueta negativa, isto é, mais próximos, em média, de outro grupo do que do seu. São municípios de fronteira entre perfis; a lista está no Apêndice C.
+
+## 8.2 Comparação com outros métodos de agrupamento
+
+```{r metodos_alternativos}
+# Concordância de Ward com k-medoides (PAM) e
+# k-médias, medida pelo índice de Rand ajustado (ARI): 1 = partições idênticas;
+# valores abaixo de 0,5 indicam concordância fraca (referência informal).
+set.seed(SEMENTE)
+g_ward <- res$cluster
+g_pam  <- cluster::pam(res$d, k = K_PRINCIPAL, diss = TRUE)$clustering
+g_km   <- kmeans(res$z, centers = K_PRINCIPAL, nstart = 50)$cluster
+
+ari_pam <- mclust::adjustedRandIndex(g_ward, g_pam)
+ari_km  <- mclust::adjustedRandIndex(g_ward, g_km)
+
+table(Ward = g_ward, PAM = g_pam)       # onde as partições divergem
+table(Ward = g_ward, `k-médias` = g_km)
+```
+
+O índice de Rand ajustado entre Ward e PAM é de **`r fmt(ari_pam, 3)`** e entre Ward e k-médias é de **`r fmt(ari_km, 3)`**.
+
+## 8.3 Estabilidade por reamostragem
+
+```{r estabilidade}
+# Similaridade de Jaccard média entre cada cluster
+# original e os obtidos em amostras bootstrap dos municípios (Hennig, 2007).
+# Referência: acima de 0,75 = estável; entre 0,60 e 0,75 = indício de padrão, com
+# dúvida; abaixo de 0,60 = instável.
+cb <- cb_list[[as.character(K_PRINCIPAL)]]
+if (!identical(as.integer(cb$partition), as.integer(res$cluster))) {
+  message("ATENÇÃO: a numeração dos clusters do clusterboot difere da solução principal.")
+}
+estab <- data.frame(
+  Cluster = seq_len(K_PRINCIPAL),
+  N = as.integer(table(res$cluster)),
+  Jaccard = fmt(cb$bootmean, 3),
+  Dissolvido = cb$bootbrd,
+  Classe = as.character(cut(cb$bootmean, c(-Inf, 0.60, 0.75, Inf), right = FALSE,
+                            labels = c("instável", "indício de padrão (dúvida)", "estável")))
+)
+tab(estab, paste0("Estabilidade dos clusters (", B_BOOT, " reamostragens bootstrap)"),
+    col.names = c("Cluster", "Municípios", "Jaccard médio", "Vezes dissolvido", "Classificação"),
+    align = "cccccc")
+```
+
+## 8.4 Correlação cofenética
+
+```{r cofenetica}
+# A correlação cofenética mede quanto o dendrograma
+# preserva as distâncias originais. Serve como limitação da representação hierárquica e
+# NÃO para escolher k. Para contexto, compara-se com a ligação média.
+coef_ward  <- cor(res$d, cophenetic(res$hc))
+coef_media <- cor(res$d, cophenetic(hclust(res$d, method = "average")))
+c(Ward = coef_ward, ligacao_media = coef_media)
+```
+
+A correlação cofenética do dendrograma de Ward é de `r fmt(coef_ward, 4)`, contra `r fmt(coef_media, 4)` da ligação média. O valor mais baixo no Ward é esperado, pois o método busca grupos internamente homogêneos e não a fidelidade a todas as distâncias; ainda assim, o coeficiente é uma limitação da representação hierárquica.
+
+## 8.5 Síntese da validação
+
+A solução principal tem silhueta média de `r fmt(res$sil_media, 4)`, `r fmt(100 * mean(sil_df$sil < 0), 1)`% de silhuetas negativas, índice de Rand ajustado de `r fmt(ari_pam, 2)` (PAM) e `r fmt(ari_km, 2)` (k-médias) com os métodos alternativos e similaridade de Jaccard entre `r fmt(min(cb$bootmean), 2)` e `r fmt(max(cb$bootmean), 2)` nas reamostragens. Esses indicadores apontam estrutura de grupos fraca. Os clusters devem ser lidos como uma **segmentação descritiva** dos municípios e não como grupos naturalmente separados.
+
+# 9. Caracterização dos clusters
+
+```{r dados_resultado}
+g <- res$cluster
+dados_res <- dados
+dados_res$cluster <- g
+dados_res$sil_ind <- res$sil[, "sil_width"]
+```
+
+## 9.1 Tamanho dos grupos
+
+```{r tamanho_clusters}
+tam <- data.frame(Cluster = sort(unique(g)), N = as.integer(table(g)))
+tam$Pct <- paste0(fmt(100 * tam$N / sum(tam$N), 2), "%")
+tab(tam, "Quantidade e percentual de municípios por cluster",
+    col.names = c("Cluster", "Número de municípios", "Percentual"), align = "ccc")
+stopifnot(sum(tam$N) == nrow(dados))
+```
+
+Os números dos clusters são apenas identificadores e não indicam ordem de qualidade. A soma dos grupos é de `r sum(tam$N)` municípios, sem perdas nem duplicações.
+
+## 9.2 Perfil dos clusters em desvios-padrão
+
+```{r perfil_z, fig.cap = "Perfil dos clusters: média de cada indicador padronizado. Fonte: elaboração própria."}
+# Substitui a classificação binária "acima/abaixo
+# da média" por um perfil em z-scores, que mostra direção e tamanho das diferenças.
+perfil_z <- aggregate(as.data.frame(res$z), by = list(Cluster = g), FUN = mean)
+
+tab(cbind(Cluster = perfil_z$Cluster, as.data.frame(lapply(perfil_z[VARS], fmt))),
+    "Média dos indicadores padronizados (z) por cluster",
+    col.names = c("Cluster", unname(ROT_CURTO[VARS])), align = "ccccc")
+
+m <- t(as.matrix(perfil_z[, VARS]))
+rownames(m) <- ROT_CURTO[VARS]
+par(mar = c(5, 4, 3, 1))
+barplot(m, beside = TRUE, names.arg = paste("Cluster", perfil_z$Cluster),
+        col = PALETA[seq_len(nrow(m))], las = 1, ylab = "Média do z-score",
+        legend.text = rownames(m), args.legend = list(x = "topright", cex = 0.75, bty = "n"))
+abline(h = 0)
+```
+
+```{r descricao_perfis, results = "asis"}
+# Descrição automática: indicadores com |z médio| >= 0,5 são destacados.
+descrever_perfis(perfil_z, tam$N)
+```
+
+A leitura é **descritiva**: os resultados identificam e comparam perfis municipais, mas não demonstram relação de causa e efeito entre as características socioeconômicas e os padrões de compra de fornecedores locais .
+
+## 9.3 Medianas e quartis nas unidades originais
+
+```{r medianas}
+# Mediana [Q1; Q3] por cluster, que resiste melhor
+# aos extremos do que a média. A tabela de médias fica como informação complementar.
+med <- rbind(
+  do.call(rbind, lapply(sort(unique(g)), function(j) {
+    c(Cluster = as.character(j), sapply(dados[g == j, VARS], med_iqr))
+  })),
+  c(Cluster = "Todos", sapply(dados[VARS], med_iqr))
+)
+tab(as.data.frame(med), "Mediana [1º quartil; 3º quartil] dos indicadores por cluster (unidades originais)",
+    col.names = c("Cluster", unname(ROT_CURTO[VARS])), align = "cccccc")
+
+medias_clusters <- aggregate(dados[VARS], by = list(Cluster = g), FUN = mean)
+medias_fmt <- cbind(Cluster = medias_clusters$Cluster,
+                    as.data.frame(lapply(medias_clusters[VARS], fmt, 1)))
+tab(medias_fmt, "Média dos indicadores por cluster (unidades originais)",
+    col.names = c("Cluster", unname(ROT_CURTO[VARS])), align = "cccccc")
+```
+
+```{r boxplots, fig.cap = "Distribuição dos indicadores por cluster (a população, na escala logarítmica, é usada para caracterizar o porte). Fonte: elaboração própria.", fig.height = 6.5}
+par(mfrow = c(2, 3), mar = c(4, 4, 3, 1))
+for (v in VARS) {
+  boxplot(dados[[v]] ~ g, main = ROT_CURTO[v], xlab = "Cluster", ylab = "",
+          col = PALETA[seq_len(K_PRINCIPAL)], outcex = 0.5)
+}
+boxplot(dados$populacao_2025 ~ g, main = "População (escala log)", xlab = "Cluster", ylab = "",
+        log = "y", col = PALETA[seq_len(K_PRINCIPAL)], outcex = 0.5)
+par(mfrow = c(1, 1))
+```
+
+## 9.4 Descrição em faixas
+
+```{r faixas}
+# Classificação em palavras com pontos de corte
+# declarados (CORTES_Z), no lugar do binário acima/abaixo da média.
+faixa <- function(z) as.character(cut(z, c(-Inf, CORTES_Z, Inf), labels = NOMES_FAIXAS))
+faixas_tab <- cbind(Cluster = perfil_z$Cluster,
+                    as.data.frame(lapply(perfil_z[VARS], faixa)))
+tab(faixas_tab, "Posição de cada cluster em relação à média geral, em faixas de desvios-padrão",
+    col.names = c("Cluster", unname(ROT_CURTO[VARS])), align = "ccccc")
+```
+
+As faixas usam os cortes de `r paste(fmt(CORTES_Z, 1), collapse = ", ")` desvio-padrão: muito abaixo (z abaixo de `r fmt(CORTES_Z[1], 1)`), abaixo, próximo da média (de `r fmt(CORTES_Z[2], 1)` a `r fmt(CORTES_Z[3], 1)`), acima e muito acima (z acima de `r fmt(CORTES_Z[4], 1)`).
+
+## 9.5 Porte do município e oferta local de fornecedores
+
+```{r porte}
+# Porte e oferta local usados apenas para
+# CARACTERIZAR os clusters (não entram no agrupamento).
+porte <- do.call(rbind, lapply(sort(unique(g)), function(j) {
+  s <- dados[g == j, ]
+  data.frame(Cluster = j, N = nrow(s), Pop = med_iqr(s$populacao_2025, 0),
+             Pct20 = fmt(100 * mean(s$populacao_2025 > 20000), 1))
+}))
+tab(porte, "População por cluster",
+    col.names = c("Cluster", "Municípios", "População: mediana [Q1; Q3]", "% com mais de 20 mil habitantes"),
+    align = "cccc")
+
+rho_pop <- cor(dados$perc_valor_local, log(dados$populacao_2025), method = "spearman")
+```
+
+A correlação de Spearman entre o percentual do valor contratado com fornecedores locais e o logaritmo da população é de `r fmt(rho_pop)`: municípios maiores tendem a comprar um pouco mais localmente, o que sugere que **porte e oferta de fornecedores** são relevantes. 
+
+## 9.6 Municípios extremos e medoides
+
+```{r extremos_clusters}
+# Municípios extremos em dois ou
+# mais indicadores e o cluster em que cada um ficou. Eles devem ser tratados como
+# enclaves, e não como "perfil típico".
+ind_ext <- apply(abs(z_original) >= CORTE_EXTREMO, 1, function(x) paste(ROT_CURTO[VARS][x], collapse = "; "))
+ext_tab <- data.frame(Municipio = dados$nome_municipio, Pop = dados$populacao_2025,
+                      NExt = n_extremos, Quais = ind_ext, Cluster = g)
+ext_tab <- ext_tab[ext_tab$NExt >= 2, ]
+ext_tab <- ext_tab[order(-ext_tab$NExt, -ext_tab$Pop), ]
+ext_tab$Pop <- fmt(ext_tab$Pop, 0)
+tab(ext_tab, paste0("Municípios extremos (|z| >= ", CORTE_EXTREMO, ") em dois ou mais indicadores"),
+    col.names = c("Município", "População", "Nº de indicadores", "Indicadores extremos", "Cluster"),
+    align = "lrclc")
+```
+
+```{r medoides}
+# O município representativo é o MEDOIDE, isto é,
+# o município com a menor soma de distâncias aos demais do próprio cluster. Substitui o
+# "mais próximo do centroide", pouco informativo em grupos muito dispersos.
+D <- as.matrix(res$d)
+medoides <- sapply(sort(unique(g)), function(k) {
+  idx <- which(g == k)
+  idx[which.min(rowSums(D[idx, idx, drop = FALSE]))]
+})
+linhas_med <- do.call(rbind, lapply(seq_along(medoides), function(i) {
+  k <- sort(unique(g))[i]
+  rbind(
+    data.frame(Cluster = k, Linha = paste("Medoide:", dados$nome_municipio[medoides[i]]),
+               t(sapply(dados[medoides[i], VARS], fmt, 1))),
+    data.frame(Cluster = k, Linha = "Mediana do cluster",
+               t(sapply(dados[g == k, VARS], function(x) fmt(median(x), 1))))
+  )
+}))
+tab(linhas_med, "Município medoide e mediana de cada cluster (unidades originais)",
+    col.names = c("Cluster", "", unname(ROT_CURTO[VARS])), align = "clccccc")
+```
+
+## 9.7 Comparação com a solução original (sem tratamento)
+
+```{r comparacao_original}
+# Quantos municípios mudam de grupo em relação ao
+# agrupamento feito sobre os indicadores sem tratamento (3 clusters, versão anterior).
+# A comparação é feita com o MESMO número de grupos (3 contra 3 e K_PRINCIPAL contra K_PRINCIPAL)
+res_orig   <- rodar_ward(dados, VARS, k = 3)
+res_orig_p <- rodar_ward(dados, VARS, k = K_PRINCIPAL)
+g_trat_3   <- cutree(res$hc, 3)
+ari_orig_3 <- mclust::adjustedRandIndex(res_orig$cluster, g_trat_3)
+ari_orig_p <- mclust::adjustedRandIndex(res_orig_p$cluster, g)
+table(`Original (3 clusters)` = res_orig$cluster, `Tratado (3 clusters)` = g_trat_3)
+
+# Para onde vão os municípios do menor grupo da solução original
+menor_orig <- as.integer(names(which.min(res_orig$tamanhos)))
+destino <- table(g_trat_3[res_orig$cluster == menor_orig])
+```
+
+A solução original (sem tratamento, 3 clusters de `r paste(res_orig$tamanhos, collapse = ", ")` municípios) tem índice de Rand ajustado de **`r fmt(ari_orig_3, 3)`** com a solução tratada de 3 clusters (e de `r fmt(ari_orig_p, 3)` quando ambas têm `r K_PRINCIPAL` clusters). Isso mostra o impacto dos extremos: no agrupamento original, o menor grupo reunia `r min(res_orig$tamanhos)` municípios de PIB, vínculos e rendimento muito altos; com o tratamento, esse grupo deixa de se isolar e seus municípios se distribuem entre os clusters tratados (`r paste0(fmt(as.integer(destino), 0), " no cluster ", names(destino), collapse = "; ")`).
+
+# 10. Análises de sensibilidade
+
+```{r sensibilidade}
+# A solução principal é comparada com alternativas
+# de tratamento, ponderação e amostra. Para cada especificação e cada k de K_SENS, mostra
+# os tamanhos, a silhueta e a concordância (ARI) com a solução principal, calculada sobre
+# os mesmos municípios.
+resumir <- function(nome, df, vars, k, pesos = NULL, manter = NULL) {
+  idx <- if (is.null(manter)) seq_len(nrow(df)) else which(manter)
+  r <- rodar_ward(df[idx, ], vars, k, pesos)
+  data.frame(Especificacao = nome, k = k, N = length(idx),
+             Tamanhos = paste(sort(as.integer(r$tamanhos), decreasing = TRUE), collapse = " / "),
+             Sil = r$sil_media,
+             ARI = mclust::adjustedRandIndex(cutree(res$hc, k)[idx], r$cluster))
+}
+
+# S1: winsorização dos indicadores socioeconômicos (percentis PERC_WINSOR), sem log
+dados_win <- dados
+dados_win[VARS_SOCIO] <- lapply(dados[VARS_SOCIO], winsorizar)
+# S1b: log seguido de winsorização
+dados_logwin <- dados_trat
+dados_logwin[VARS_SOCIO] <- lapply(dados_trat[VARS_SOCIO], winsorizar)
+
+# S2: pesos iguais para as duas dimensões (50% compras locais, 50% contexto)
+pesos_iguais <- c(rep(0.5 / length(VARS_COMPRAS), length(VARS_COMPRAS)),
+                  rep(0.5 / length(VARS_SOCIO), length(VARS_SOCIO)))
+
+# S3: confiabilidade mínima (cobertura e, se disponível, número de contratações)
+manter_conf <- dados$cobertura_valor >= COBERTURA_VALOR_MIN &
+  dados$cobertura_contratacoes >= COBERTURA_CONTRATACOES_MIN
+if (COL_N_CONTRATACOES %in% names(dados)) {
+  manter_conf <- manter_conf & dados[[COL_N_CONTRATACOES]] >= N_CONTRATACOES_MIN
+}
+
+# S4: bloco socioeconômico resumido no 1º componente principal
+dados_pca <- data.frame(dados_trat[VARS_COMPRAS],
+                        socio_pc1 = prcomp(dados_z[, VARS_SOCIO])$x[, 1])
+
+sens <- do.call(rbind, lapply(K_SENS, function(k) {
+  rbind(
+    resumir("Principal: log + z-score, 5 variáveis", dados_trat, VARS, k),
+    resumir("Original: sem tratamento", dados, VARS, k),
+    resumir("S1: winsorização (sem log)", dados_win, VARS, k),
+    resumir("S1b: log + winsorização", dados_logwin, VARS, k),
+    resumir("S2: pesos iguais entre as dimensões", dados_trat, VARS, k, pesos_iguais),
+    resumir("S3: cobertura/contratos mínimos", dados_trat, VARS, k, manter = manter_conf),
+    resumir("S4: bloco socioeconômico em 1 componente (compras locais pesam 2/3)", dados_pca, c(VARS_COMPRAS, "socio_pc1"), k)
+  )
+}))
+sens_exib <- sens
+sens_exib$Sil <- fmt(sens$Sil, 3)
+sens_exib$ARI <- fmt(sens$ARI, 3)
+sens_exib$N <- fmt(sens$N, 0)
+tab(sens_exib, "Análise de sensibilidade: especificações alternativas e concordância com a solução principal",
+    col.names = c("Especificação", "k", "N", "Tamanhos dos grupos", "Silhueta média",
+                  "ARI com a principal"),
+    align = "lcrrcc")
+```
+
+A análise de sensibilidade usa winsorização nos percentis `r paste(100 * PERC_WINSOR, collapse = " e ")` e, na especificação S3, mantém os `r sum(manter_conf)` municípios com cobertura por valor de pelo menos `r COBERTURA_VALOR_MIN`% e cobertura por quantidade de pelo menos `r COBERTURA_CONTRATACOES_MIN`%`r if (COL_N_CONTRATACOES %in% names(dados)) paste0(" e com ao menos ", N_CONTRATACOES_MIN, " contratações") else ""`. Entre as especificações alternativas, o índice de Rand ajustado com a solução principal varia de `r fmt(min(sens$ARI[!grepl("^Principal", sens$Especificacao)]), 2)` a `r fmt(max(sens$ARI[!grepl("^Principal", sens$Especificacao)]), 2)`. A especificação S4 dá peso de 2/3 às compras locais e de 1/3 ao contexto socioeconômico, o que explica sua baixa concordância com a solução principal. As partições mudam de forma relevante conforme o tratamento e a ponderação das variáveis: isso reforça que os agrupamentos são uma **segmentação descritiva**, e não grupos naturais, e que as conclusões devem se apoiar nos padrões que se repetem entre as especificações.
+
+
+## 10.1 Comparação dos perfis: solução principal e S3
+
+```{r comparacao_perfis_s3}
+# Verificar os requisitos da análise
+stopifnot(K_PRINCIPAL == 2)
+stopifnot(COL_N_CONTRATACOES %in% names(dados))
+
+# Municípios que atendem aos critérios da S3
+idx_s3 <- which(manter_conf)
+
+# Reexecutar Ward.D2 somente com os municípios da S3
+res_s3_comp <- rodar_ward(
+  dados_trat[idx_s3, , drop = FALSE],
+  VARS,
+  K_PRINCIPAL
+)
+
+g_s3 <- res_s3_comp$cluster
+
+# Alinhar os rótulos da S3 aos da solução principal,
+# buscando a maior correspondência entre municípios
+if (sum(g[idx_s3] == g_s3) < sum(g[idx_s3] != g_s3)) {
+  g_s3 <- 3L - g_s3
+}
+
+# Calcular as médias nas unidades ORIGINAIS dos indicadores
+medias_por_grupo <- function(indices, grupos) {
+  m <- do.call(rbind, lapply(1:2, function(k) {
+    colMeans(dados[indices[grupos == k], VARS, drop = FALSE])
+  }))
+  rownames(m) <- paste("Cluster", 1:2)
+  m
+}
+
+medias_principal <- medias_por_grupo(
+  seq_len(nrow(dados)), g
+)
+
+medias_s3 <- medias_por_grupo(idx_s3, g_s3)
+
+# Organizar as médias: uma linha por cluster e solução
+medias_linhas <- rbind(
+  medias_principal[1:2, VARS, drop = FALSE],
+  medias_s3[1:2, VARS, drop = FALSE]
+)
+
+# Criar tabela comparativa com os indicadores nas colunas
+tabela_comparacao_s3 <- data.frame(
+  Solução = c("Principal", "Principal", "S3", "S3"),
+  Cluster = c(1, 2, 1, 2),
+
+  `Total municípios` = c(
+    nrow(dados), nrow(dados),
+    length(idx_s3), length(idx_s3)
+  ),
+
+  `Municípios no cluster` = c(
+    sum(g == 1), sum(g == 2),
+    sum(g_s3 == 1), sum(g_s3 == 2)
+  ),
+
+  `Silhueta média` = fmt(c(
+    res$sil_media, res$sil_media,
+    res_s3_comp$sil_media, res_s3_comp$sil_media
+  ), 3),
+
+  `% valor local` = fmt(
+    medias_linhas[, "perc_valor_local"], 2
+  ),
+
+  `% contratações locais` = fmt(
+    medias_linhas[, "perc_contratacoes_locais"], 2
+  ),
+
+  `Rendimento pc (reais)` = fmt(
+  medias_linhas[, "rendimento_pc_2022"], 2
+  ),
+
+  `Vínculos/mil hab.` = fmt(
+    medias_linhas[, "vinculos_formais_1000hab"], 2
+  ),
+
+  `PIB pc (reais)` = fmt(
+    medias_linhas[, "pib_pc_2023"], 2
+  ),
+
+  check.names = FALSE
+)
+
+# Conferir concordância entre as classificações
+ari_s3_comp <- mclust::adjustedRandIndex(
+  g[idx_s3], g_s3
+)
+
+cat("ARI da S3:", fmt(ari_s3_comp, 3), "\n\n")
+
+# Intercalar as soluções por cluster:
+# Principal 1, S3 1, Principal 2, S3 2
+tabela_comparacao_s3 <- tabela_comparacao_s3[
+  c(1, 3, 2, 4), , drop = FALSE
+]
+
+# Reiniciar a numeração das linhas
+rownames(tabela_comparacao_s3) <- NULL
+
+# Exibir tabela no R Markdown
+tab(
+  tabela_comparacao_s3,
+  "Comparação dos perfis médios: solução principal e S3",
+  align = "lcrrrccccc"
+)
+```
+
+
+
+# 11. Desenho alternativo: agrupar apenas pelo contexto socioeconômico
+
+```{r contexto_apenas}
+# Responde à pergunta
+# "municípios de contexto socioeconômico semelhante diferem na participação de
+# fornecedores locais?". As compras locais NÃO participam da formação dos grupos;
+# por isso a comparação não é circular. Com N grande, relata-se também o tamanho de efeito.
+indice_socio <- rowMeans(scale(dados_trat[VARS_SOCIO]))
+
+resultados_ctx <- lapply(K_CTX, function(k) {
+  r <- rodar_ward(dados_trat, VARS_SOCIO, k)
+  gk <- ordenar_grupos(r$cluster, scale(dados_trat[VARS_SOCIO]))   # 1 = menor nível
+  list(k = k, g = gk, sil = r$sil_media)
+})
+
+# Tamanho de efeito do teste de Kruskal-Wallis: epsilon-quadrado = H / (N - 1)
+kw_tab <- do.call(rbind, lapply(resultados_ctx, function(r) {
+  do.call(rbind, lapply(c("perc_valor_local", "perc_contratacoes_locais"), function(v) {
+    kw <- kruskal.test(dados[[v]] ~ factor(r$g))
+    data.frame(k = r$k, Sil = fmt(r$sil, 3), Indicador = ROT_CURTO[v],
+               H = fmt(unname(kw$statistic)), p = fmt_p(kw$p.value),
+               Eps = fmt(unname(kw$statistic) / (nrow(dados) - 1), 3))
+  }))
+}))
+tab(kw_tab, "Compras locais entre grupos formados apenas pelo contexto socioeconômico (Kruskal-Wallis)",
+    col.names = c("k", "Silhueta média", "Indicador de compras locais", "H", "p-valor",
+                  "Epsilon-quadrado"), align = "ccrccc")
+
+ctx_med <- do.call(rbind, lapply(resultados_ctx, function(r) {
+  do.call(rbind, lapply(sort(unique(r$g)), function(j) {
+    s <- dados[r$g == j, ]
+    data.frame(k = r$k, Grupo = j, N = nrow(s),
+               V = med_iqr(s$perc_valor_local), C = med_iqr(s$perc_contratacoes_locais),
+               Renda = fmt(median(s$rendimento_pc_2022), 0),
+               Vinc = fmt(median(s$vinculos_formais_1000hab), 0),
+               PIB = fmt(median(s$pib_pc_2023), 0))
+  }))
+}))
+tab(ctx_med, "Contexto e compras locais por grupo (1 = menor nível socioeconômico; mediana [Q1; Q3])",
+    col.names = c("k", "Grupo", "Municípios", "% valor local", "% contratações locais",
+                  "Rendimento pc (em reais)", "Vínculos/mil hab.", "PIB pc (em reais)"),
+    align = "cccccccc")
+```
+
+```{r contexto_boxplot, fig.cap = "Percentual do valor contratado com fornecedores locais por grupo de contexto socioeconômico (maior k analisado; 1 = menor nível). Fonte: elaboração própria.", fig.height = 5}
+r_max <- resultados_ctx[[length(resultados_ctx)]]
+boxplot(dados$perc_valor_local ~ r_max$g, xlab = "Grupo de contexto socioeconômico",
+        ylab = "% do valor contratado com fornecedores locais",
+        col = PALETA[seq_len(r_max$k)], outcex = 0.5)
+```
+
+```{r contexto_spearman}
+ct <- cor.test(dados$perc_valor_local, indice_socio, method = "spearman", exact = FALSE)
+```
+
+Os grupos formados apenas pelo contexto diferem na participação de fornecedores locais, mas a diferença é **pequena**: o tamanho de efeito (epsilon-quadrado) fica entre `r fmt(min(as.numeric(sub(",", ".", kw_tab$Eps))), 3)` e `r fmt(max(as.numeric(sub(",", ".", kw_tab$Eps))), 3)`, isto é, o contexto socioeconômico explica pouco da variação das compras locais. A correlação de Spearman entre o percentual do valor local e um índice socioeconômico (média dos três indicadores padronizados) é de `r fmt(unname(ct$estimate))` (p `r fmt_p(ct$p.value)`). Associação fraca, mas distinta de zero.
+
+# 12. Limitações e cuidados de interpretação
+
+- **Período dos dados:** contratos de um único exercício (2025) e indicadores de anos de referência distintos (rendimento: Censo 2022; PIB: 2023; população e vínculos: 2025).
+- **Definição de "local":** fornecedor com estabelecimento no mesmo município do órgão contratante. Não considera fornecedores da mesma região, e contratos com CPF e contratações sem município identificado ficam fora; a cobertura por valor chega a `r fmt(min(dados$cobertura_valor), 1)`% e a por quantidade a `r fmt(min(dados$cobertura_contratacoes), 1)`% em alguns municípios.
+- **Estrutura de grupos fraca e sensível:** silhueta média de `r fmt(res$sil_media, 3)`, `r fmt(100 * mean(sil_df$sil < 0), 1)`% de silhuetas negativas, estabilidade entre `r fmt(min(cb$bootmean), 2)` e `r fmt(max(cb$bootmean), 2)` e concordância com especificações alternativas (ARI) de `r fmt(min(sens$ARI[!grepl("^Principal", sens$Especificacao)]), 2)` a `r fmt(max(sens$ARI[!grepl("^Principal", sens$Especificacao)]), 2)`.
+- **Peso das dimensões:** com cinco variáveis, o contexto socioeconômico pesa mais (3 de 5 variáveis, com variância concentrada em uma direção); os resultados dependem dessa escolha (seção 10).
+- **Nível de análise:** a unidade é o município, e os resultados não permitem inferir o comportamento de contratos ou empresas individuais (falácia ecológica).
+- **Associação e causalidade:** os resultados são descritivos e não indicam relação de causa e efeito.
+- **Data de extração da base do TCEMG:** 12/08/2026, pois dados de contratos podem ser atualizados depois.
+
+# 13. Informações da sessão do R
+
+O registro do ambiente computacional (versões do R e dos pacotes) permite reproduzir a análise. Recomenda-se, em complemento, congelar as versões com o pacote `renv` (`renv::init()`).
+
+```{r session_info}
+sessionInfo()
+```
+
+# Apêndice A: perfil da solução alternativa
+
+```{r apendice_a}
+# Perfil dos clusters para outro número de grupos
+# (K_ALT), para verificar se as conclusões principais mudam.
+res_alt <- rodar_ward(dados_trat, VARS, k = K_ALT)
+g_alt <- res_alt$cluster
+
+perfil_alt <- aggregate(as.data.frame(res_alt$z), by = list(Cluster = g_alt), FUN = mean)
+tab(cbind(Cluster = perfil_alt$Cluster, N = as.integer(table(g_alt)),
+          as.data.frame(lapply(perfil_alt[VARS], fmt))),
+    paste0("Perfil em z-scores da solução com ", K_ALT, " clusters (silhueta média ",
+           fmt(res_alt$sil_media, 4), ")"),
+    col.names = c("Cluster", "Municípios", unname(ROT_CURTO[VARS])), align = "cccccc")
+
+med_alt <- rbind(
+  do.call(rbind, lapply(sort(unique(g_alt)), function(j) {
+    c(Cluster = as.character(j), sapply(dados[g_alt == j, VARS], med_iqr))
+  })),
+  c(Cluster = "Todos", sapply(dados[VARS], med_iqr))
+)
+tab(as.data.frame(med_alt),
+    paste0("Mediana [Q1; Q3] dos indicadores na solução com ", K_ALT, " clusters (unidades originais)"),
+    col.names = c("Cluster", unname(ROT_CURTO[VARS])), align = "cccccc")
+
+table(`Solução principal` = g, `Solução alternativa` = g_alt)
+```
+
+```{r apendice_a_descricao, results = "asis"}
+descrever_perfis(perfil_alt, as.integer(table(g_alt)))
+```
+
+# Apêndice B: municípios segundo o cluster da solução principal
+
+```{r apendice_b}
+mun_clusters <- dados_res[order(dados_res$cluster, dados_res$nome_municipio),
+                          c("cod_municipio", "nome_municipio", "cluster")]
+tab(mun_clusters, "Municípios segundo o cluster de pertencimento (solução principal)",
+    col.names = c("Código do município", "Município", "Cluster"),
+    align = "clc", longa = TRUE)
+```
+
+# Apêndice C: municípios com silhueta negativa
+
+```{r apendice_c}
+# Municípios de fronteira entre perfis.
+neg <- data.frame(Municipio = dados$nome_municipio, Cluster = sil_df$cluster,
+                  Vizinho = sil_df$vizinho, Silhueta = sil_df$sil)
+neg <- neg[neg$Silhueta < 0, ]
+neg <- neg[order(neg$Cluster, neg$Silhueta), ]
+neg$Silhueta <- fmt(neg$Silhueta, 3)
+tab(neg, "Municípios com silhueta negativa na solução principal",
+    col.names = c("Município", "Cluster atribuído", "Cluster vizinho", "Silhueta individual"),
+    align = "lccc", longa = TRUE)
+    
+```
+
+
